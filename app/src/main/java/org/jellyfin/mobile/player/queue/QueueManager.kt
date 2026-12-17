@@ -1,19 +1,23 @@
 package org.jellyfin.mobile.player.queue
 
+import android.app.Application
 import android.net.Uri
 import androidx.annotation.CheckResult
 import androidx.core.net.toUri
+import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
+import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.SingleSampleMediaSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.jellyfin.mobile.data.dao.DownloadDao
 import org.jellyfin.mobile.downloads.DownloadFileType
-import org.jellyfin.mobile.downloads.DownloadStatus
 import org.jellyfin.mobile.player.PlayerException
 import org.jellyfin.mobile.player.PlayerViewModel
 import org.jellyfin.mobile.player.deviceprofile.CodecHelpers
@@ -130,20 +134,31 @@ class QueueManager(
         }
 
         val mainFile = files.find { it.type == DownloadFileType.ITEM } ?: return PlayerException.NetworkFailure()
-        val subtitleFiles = files
-            .filter { it.type == DownloadFileType.SUBTITLE && it.status == DownloadStatus.DOWNLOADED }
-            .mapNotNull { file ->
-                val index = file.subtitleIndex ?: return@mapNotNull null
-                val mimeType = CodecHelpers.getSubtitleMimeType(file.subtitleCodec) ?: return@mapNotNull null
+        val subtitleFiles = withContext(Dispatchers.IO) {
+            files
+                .filter { it.type == DownloadFileType.SUBTITLE }
+                .mapNotNull { file ->
+                    val documentFile = DocumentFile.fromSingleUri(viewModel.getApplication<Application>(), file.uri)
+                    if (documentFile?.exists() != true || documentFile.length() <= 0L) return@mapNotNull null
 
-                LocalSubtitleFile(
-                    uri = file.uri,
-                    index = index,
-                    mimeType = mimeType,
-                    displayTitle = file.subtitleDisplayTitle.orEmpty(),
-                    language = file.subtitleLanguage ?: Constants.LANGUAGE_UNDEFINED,
-                )
-            }
+                    val index = file.subtitleIndex ?: parseSubtitleIndex(file.fileName) ?: return@mapNotNull null
+                    val codec = file.subtitleCodec ?: getSubtitleCodec(file.fileName) ?: return@mapNotNull null
+                    val mimeType = CodecHelpers.getSubtitleMimeType(codec) ?: return@mapNotNull null
+
+                    LocalSubtitleFile(
+                        uri = file.uri,
+                        index = index,
+                        mimeType = mimeType,
+                        displayTitle = file.subtitleDisplayTitle.orEmpty(),
+                        language = file.subtitleLanguage ?: Constants.LANGUAGE_UNDEFINED,
+                    )
+                }
+        }
+
+        Timber.i("Preparing %d local subtitle files for item %s", subtitleFiles.size, download.itemId)
+        subtitleFiles.forEach { subtitle ->
+            Timber.d("Local subtitle: index=%d mime=%s uri=%s", subtitle.index, subtitle.mimeType, subtitle.uri)
+        }
 
         val mediaSource = LocalJellyfinMediaSource(
             itemId = download.itemId,
@@ -459,6 +474,7 @@ class QueueManager(
         }
     }
 
+    @Suppress("DEPRECATION")
     @CheckResult
     private fun createDownloadVideoMediaSource(
         mediaSourceId: String,
@@ -471,10 +487,34 @@ class QueueManager(
             .setMediaId(mediaSourceId)
             .setUri(fileUri)
             .setCustomCacheKey(fileUri.toString())
-            .setSubtitleConfigurations(subtitleConfigurations)
             .build()
 
-        return factory.createMediaSource(mediaItem)
+        val mainMediaSource = factory.createMediaSource(mediaItem)
+        if (subtitleConfigurations.isEmpty()) return mainMediaSource
+
+        // Build subtitle sources explicitly instead of letting DefaultMediaSourceFactory do it. The factory may create
+        // lazily parsed progressive sources, which are not always visible in the player tracks when selecting subtitles.
+        val dataSourceFactory: CacheDataSource.Factory = get()
+        val subtitleSources = subtitleConfigurations.map { configuration ->
+            SingleSampleMediaSource.Factory(dataSourceFactory)
+                .createMediaSource(configuration, C.TIME_UNSET)
+        }
+
+        return MergingMediaSource(mainMediaSource, *subtitleSources.toTypedArray())
+    }
+
+    private fun parseSubtitleIndex(fileName: String): Int? =
+        Regex("""\.(\d+)\.[^.]+$""").find(fileName)?.groupValues?.get(1)?.toIntOrNull()
+            ?: Regex("""subtitle_(\d+)""").find(fileName)?.groupValues?.get(1)?.toIntOrNull()
+
+    private fun getSubtitleCodec(fileName: String): String? = when (fileName.substringAfterLast('.', "").lowercase()) {
+        "srt" -> "srt"
+        "ass", "ssa" -> "ass"
+        "vtt", "webvtt" -> "vtt"
+        "ttml" -> "ttml"
+        "sub", "idx" -> "sub"
+        "sup" -> "pgs"
+        else -> null
     }
 
     /**

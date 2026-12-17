@@ -11,6 +11,7 @@ import org.jellyfin.sdk.model.api.MediaStream
 import org.jellyfin.sdk.model.api.MediaStreamType
 import org.jellyfin.sdk.model.api.PlayMethod
 import org.jellyfin.sdk.model.api.SubtitleDeliveryMethod
+import timber.log.Timber
 
 class TrackSelectionHelper(
     private val viewModel: PlayerViewModel,
@@ -138,6 +139,15 @@ class TrackSelectionHelper(
         }
 
         val player = viewModel.playerOrNull ?: return false
+        if (mediaSource is LocalJellyfinMediaSource) {
+            Timber.d(
+                "Selecting local subtitle index=%d isExternal=%s hasLocal=%s files=%d",
+                subtitleStream.index,
+                subtitleStream.isExternal,
+                mediaSource.hasLocalSubtitle(subtitleStream.index),
+                mediaSource.subtitleFiles.size,
+            )
+        }
         val deliveryMethod = when (mediaSource) {
             is LocalJellyfinMediaSource -> if (
                 subtitleStream.isExternal || mediaSource.hasLocalSubtitle(subtitleStream.index)
@@ -175,6 +185,11 @@ class TrackSelectionHelper(
                         return trackSelector.selectTrackByTypeAndGroup(C.TRACK_TYPE_TEXT, group.mediaTrackGroup)
                     }
                 }
+                Timber.d(
+                    "No external subtitle track found for index %d; groups=%s",
+                    subtitleStream.index,
+                    player.currentTracks.groups.joinToString { group -> group.getTrackFormat(0).id.toString() },
+                )
                 return false
             }
 
