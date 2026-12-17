@@ -7,13 +7,10 @@ import androidx.core.net.toUri
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
-import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
-import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
-import androidx.media3.exoplayer.source.SingleSampleMediaSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.jellyfin.mobile.data.dao.DownloadDao
@@ -474,7 +471,6 @@ class QueueManager(
         }
     }
 
-    @Suppress("DEPRECATION")
     @CheckResult
     private fun createDownloadVideoMediaSource(
         mediaSourceId: String,
@@ -487,20 +483,10 @@ class QueueManager(
             .setMediaId(mediaSourceId)
             .setUri(fileUri)
             .setCustomCacheKey(fileUri.toString())
+            .setSubtitleConfigurations(subtitleConfigurations)
             .build()
 
-        val mainMediaSource = factory.createMediaSource(mediaItem)
-        if (subtitleConfigurations.isEmpty()) return mainMediaSource
-
-        // Build subtitle sources explicitly instead of letting DefaultMediaSourceFactory do it. The factory may create
-        // lazily parsed progressive sources, which are not always visible in the player tracks when selecting subtitles.
-        val dataSourceFactory: CacheDataSource.Factory = get()
-        val subtitleSources = subtitleConfigurations.map { configuration ->
-            SingleSampleMediaSource.Factory(dataSourceFactory)
-                .createMediaSource(configuration, C.TIME_UNSET)
-        }
-
-        return MergingMediaSource(mainMediaSource, *subtitleSources.toTypedArray())
+        return factory.createMediaSource(mediaItem)
     }
 
     private fun parseSubtitleIndex(fileName: String): Int? =

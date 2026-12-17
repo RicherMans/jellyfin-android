@@ -153,7 +153,7 @@ val applicationModule = module {
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
             .setCacheWriteDataSinkFactory(null)
             .setCacheKeyFactory { spec ->
-                spec.key ?: spec.uri.extractId()
+                spec.key ?: runCatching { spec.uri.extractId() }.getOrElse { spec.uri.toString() }
             }
     }
 
