@@ -139,9 +139,12 @@ class TrackSelectionHelper(
 
         val player = viewModel.playerOrNull ?: return false
         val deliveryMethod = when (mediaSource) {
-            is LocalJellyfinMediaSource -> when {
-                subtitleStream.isExternal -> SubtitleDeliveryMethod.EXTERNAL
-                else -> SubtitleDeliveryMethod.EMBED
+            is LocalJellyfinMediaSource -> if (
+                subtitleStream.isExternal || mediaSource.hasLocalSubtitle(subtitleStream.index)
+            ) {
+                SubtitleDeliveryMethod.EXTERNAL
+            } else {
+                SubtitleDeliveryMethod.EMBED
             }
 
             else -> subtitleStream.deliveryMethod

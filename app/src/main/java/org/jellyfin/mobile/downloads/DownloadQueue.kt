@@ -14,8 +14,13 @@ import org.jellyfin.mobile.data.entity.DownloadFiles
 import org.jellyfin.sdk.api.client.ApiClient
 import org.jellyfin.sdk.api.client.extensions.imageApi
 import org.jellyfin.sdk.api.client.extensions.libraryApi
+import org.jellyfin.sdk.api.client.extensions.subtitleApi
 import org.jellyfin.sdk.model.api.ImageFormat
 import org.jellyfin.sdk.model.api.ImageType
+import org.jellyfin.sdk.model.api.MediaSourceInfo
+import org.jellyfin.sdk.model.api.MediaStream
+import org.jellyfin.sdk.model.api.MediaStreamType
+import timber.log.Timber
 import java.io.IOException
 
 class DownloadQueue(
@@ -27,6 +32,13 @@ class DownloadQueue(
     okHttpClient: OkHttpClient,
 ) {
     private data class QueuedFile(val file: DownloadFileEntity, val remoteUri: Uri)
+
+    private data class SubtitleMetadata(
+        val index: Int,
+        val language: String?,
+        val codec: String?,
+        val displayTitle: String?,
+    )
 
     private val _downloader = FileDownloader(okHttpClient)
     private val _downloads = mutableListOf<DownloadFiles>()
@@ -66,7 +78,11 @@ class DownloadQueue(
             )
 
             for (queuedFile in queuedFiles) {
-                download(api, queuedFile, notificationProgressCallback)
+                if (queuedFile.file.type == DownloadFileType.SUBTITLE) {
+                    downloadSubtitle(api, queuedFile, notificationProgressCallback)
+                } else {
+                    download(api, queuedFile, notificationProgressCallback)
+                }
             }
 
             notificationProgressCallback.onEnd()
@@ -129,6 +145,27 @@ class DownloadQueue(
         }
     }
 
+    /**
+     * Downloads an external subtitle file. Subtitles are optional for playback, so a failed download should never
+     * prevent the main item from being downloaded. The failed file is removed instead so it can be retried later.
+     */
+    @Suppress("TooGenericExceptionCaught")
+    private suspend fun downloadSubtitle(
+        api: ApiClient,
+        queuedFile: QueuedFile,
+        progressCallback: FileDownloader.ProgressCallback,
+    ) {
+        try {
+            download(api, queuedFile, progressCallback)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.w(e, "Failed to download subtitle ${queuedFile.file.fileName}, skipping")
+            DocumentFile.fromSingleUri(context, queuedFile.file.uri)?.delete()
+            downloadDao.deleteFile(queuedFile.file.id)
+        }
+    }
+
     private suspend fun prepareFiles(api: ApiClient, downloadWithFiles: DownloadFiles): List<QueuedFile> {
         val storageLocation = storageManager.getStorageLocation()
         val itemLocation = storageLocation?.findFile(downloadWithFiles.download.path)
@@ -141,6 +178,9 @@ class DownloadQueue(
 
             // Add main item second as it is (often) the largest and important file
             prepareMainFile(api, downloadWithFiles, itemLocation).let(::add)
+
+            // Add external subtitles after the main item
+            prepareSubtitleFiles(api, downloadWithFiles, itemLocation).forEach(::add)
         }
     }
 
@@ -181,12 +221,113 @@ class DownloadQueue(
         )
     }
 
+    private suspend fun prepareSubtitleFiles(
+        api: ApiClient,
+        downloadWithFiles: DownloadFiles,
+        itemLocation: DocumentFile,
+    ): List<QueuedFile> {
+        val mediaSource = downloadWithFiles.download.item.mediaSources?.firstOrNull() ?: return emptyList()
+        val queuedFiles = mutableListOf<QueuedFile>()
+
+        for (stream in mediaSource.mediaStreams.orEmpty()) {
+            if (stream.type == MediaStreamType.SUBTITLE && stream.isExternal) {
+                prepareSubtitleFile(api, downloadWithFiles, mediaSource, stream, itemLocation)
+                    ?.let(queuedFiles::add)
+            }
+        }
+
+        return queuedFiles
+    }
+
+    private suspend fun prepareSubtitleFile(
+        api: ApiClient,
+        downloadWithFiles: DownloadFiles,
+        mediaSource: MediaSourceInfo,
+        stream: MediaStream,
+        itemLocation: DocumentFile,
+    ): QueuedFile? {
+        val extension = getSubtitleExtension(stream.codec) ?: return null
+        val remoteUri = getSubtitleUri(api, downloadWithFiles, mediaSource, stream, extension) ?: return null
+        val fileName = getSubtitleFileName(downloadWithFiles.download.item.path, stream, extension)
+
+        return QueuedFile(
+            file = createOrUpdateFile(
+                filter = { it.type == DownloadFileType.SUBTITLE && it.subtitleIndex == stream.index },
+                downloadWithFiles = downloadWithFiles,
+                itemLocation = itemLocation,
+                type = DownloadFileType.SUBTITLE,
+                fileName = fileName,
+                subtitle = SubtitleMetadata(
+                    index = stream.index,
+                    language = stream.language,
+                    codec = stream.codec,
+                    displayTitle = stream.displayTitle,
+                ),
+            ),
+            remoteUri = remoteUri,
+        )
+    }
+
+    private fun getSubtitleUri(
+        api: ApiClient,
+        downloadWithFiles: DownloadFiles,
+        mediaSource: MediaSourceInfo,
+        stream: MediaStream,
+        extension: String,
+    ): Uri? {
+        stream.deliveryUrl?.takeIf { it.isNotBlank() }?.let { deliveryUrl ->
+            return if (deliveryUrl.startsWith("http://") || deliveryUrl.startsWith("https://")) {
+                Uri.parse(deliveryUrl)
+            } else {
+                api.createUrl(deliveryUrl).toUri()
+            }
+        }
+
+        val mediaSourceId = mediaSource.id?.takeIf { it.isNotBlank() } ?: return null
+        return api.subtitleApi.getSubtitleUrl(
+            routeItemId = downloadWithFiles.download.item.id,
+            routeMediaSourceId = mediaSourceId,
+            routeIndex = stream.index,
+            routeFormat = extension,
+        ).toUri()
+    }
+
+    private fun getSubtitleFileName(
+        itemPath: String?,
+        stream: MediaStream,
+        extension: String,
+    ): String {
+        val baseName = itemPath
+            ?.replace(Regex("^.*[\\\\/]"), "")
+            ?.substringBeforeLast('.')
+            ?.takeIf { it.isNotBlank() }
+            ?: "subtitle"
+        val language = stream.language
+            ?.replace(Regex("[^A-Za-z0-9_-]"), "")
+            ?.takeIf { it.isNotBlank() }
+            ?: "und"
+
+        return "$baseName.$language.${stream.index}.$extension"
+    }
+
+    private fun getSubtitleExtension(codec: String?): String? = when (codec?.lowercase()) {
+        "srt", "subrip" -> "srt"
+        "ass", "ssa" -> "ass"
+        "vtt", "webvtt" -> "vtt"
+        "ttml" -> "ttml"
+        "sub", "idx" -> "sub"
+        "pgs", "pgssub" -> "sup"
+        else -> null
+    }
+
+    @Suppress("LongParameterList")
     private suspend fun createOrUpdateFile(
         filter: (DownloadFileEntity) -> Boolean,
         downloadWithFiles: DownloadFiles,
         itemLocation: DocumentFile,
         type: DownloadFileType,
         fileName: String,
+        subtitle: SubtitleMetadata? = null,
     ): DownloadFileEntity {
         var downloadFile = downloadWithFiles.files.firstOrNull(filter)
 
@@ -201,6 +342,10 @@ class DownloadQueue(
                 fileName = fileName,
                 uri = file.uri,
                 status = DownloadStatus.QUEUED,
+                subtitleIndex = subtitle?.index,
+                subtitleLanguage = subtitle?.language,
+                subtitleCodec = subtitle?.codec,
+                subtitleDisplayTitle = subtitle?.displayTitle,
             )
             downloadDao.updateFile(downloadFile)
             return downloadFile
@@ -212,6 +357,10 @@ class DownloadQueue(
                 fileName = fileName,
                 uri = file.uri,
                 status = DownloadStatus.QUEUED,
+                subtitleIndex = subtitle?.index,
+                subtitleLanguage = subtitle?.language,
+                subtitleCodec = subtitle?.codec,
+                subtitleDisplayTitle = subtitle?.displayTitle,
             )
 
             val id = downloadDao.insertFile(downloadFile)

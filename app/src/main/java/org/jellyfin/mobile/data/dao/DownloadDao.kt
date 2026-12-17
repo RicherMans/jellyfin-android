@@ -51,4 +51,7 @@ interface DownloadDao {
 
     @Update(onConflict = OnConflictStrategy.REPLACE)
     suspend fun updateFile(entity: DownloadFileEntity): Int
+
+    @Query("DELETE FROM download_file WHERE id = :id")
+    suspend fun deleteFile(id: Long)
 }

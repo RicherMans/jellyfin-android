@@ -13,17 +13,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.jellyfin.mobile.data.dao.DownloadDao
 import org.jellyfin.mobile.downloads.DownloadFileType
+import org.jellyfin.mobile.downloads.DownloadStatus
 import org.jellyfin.mobile.player.PlayerException
 import org.jellyfin.mobile.player.PlayerViewModel
+import org.jellyfin.mobile.player.deviceprofile.CodecHelpers
 import org.jellyfin.mobile.player.deviceprofile.DeviceProfileBuilder
 import org.jellyfin.mobile.player.interaction.PlayOptions
 import org.jellyfin.mobile.player.interaction.PlayerWebPreferences
 import org.jellyfin.mobile.player.source.ExternalSubtitleStream
 import org.jellyfin.mobile.player.source.JellyfinMediaSource
 import org.jellyfin.mobile.player.source.LocalJellyfinMediaSource
+import org.jellyfin.mobile.player.source.LocalSubtitleFile
 import org.jellyfin.mobile.player.source.MediaSourceResolver
 import org.jellyfin.mobile.player.source.PlaybackDetails
 import org.jellyfin.mobile.player.source.RemoteJellyfinMediaSource
+import org.jellyfin.mobile.utils.Constants
 import org.jellyfin.sdk.api.client.ApiClient
 import org.jellyfin.sdk.api.client.extensions.systemApi
 import org.jellyfin.sdk.api.client.extensions.videosApi
@@ -126,6 +130,20 @@ class QueueManager(
         }
 
         val mainFile = files.find { it.type == DownloadFileType.ITEM } ?: return PlayerException.NetworkFailure()
+        val subtitleFiles = files
+            .filter { it.type == DownloadFileType.SUBTITLE && it.status == DownloadStatus.DOWNLOADED }
+            .mapNotNull { file ->
+                val index = file.subtitleIndex ?: return@mapNotNull null
+                val mimeType = CodecHelpers.getSubtitleMimeType(file.subtitleCodec) ?: return@mapNotNull null
+
+                LocalSubtitleFile(
+                    uri = file.uri,
+                    index = index,
+                    mimeType = mimeType,
+                    displayTitle = file.subtitleDisplayTitle.orEmpty(),
+                    language = file.subtitleLanguage ?: Constants.LANGUAGE_UNDEFINED,
+                )
+            }
 
         val mediaSource = LocalJellyfinMediaSource(
             itemId = download.itemId,
@@ -134,6 +152,7 @@ class QueueManager(
             playSessionId = download.id.toString(),
             playbackDetails = PlaybackDetails(startTime, audioStreamIndex, subtitleStreamIndex),
             remoteFileUri = mainFile.uri,
+            subtitleFiles = subtitleFiles,
         )
         startTime?.let { duration -> mediaSource.startTime = duration }
         audioStreamIndex?.let { index -> mediaSource.selectAudioStream(mediaSource.audioStreams[index]) }
@@ -324,7 +343,8 @@ class QueueManager(
      */
     @CheckResult
     private fun prepareStreams(source: LocalJellyfinMediaSource): MediaSource {
-        return createDownloadVideoMediaSource(source.id, source.remoteFileUri)
+        val subtitleConfigurations = createLocalSubtitleMediaSources(source)
+        return createDownloadVideoMediaSource(source.id, source.remoteFileUri, subtitleConfigurations)
     }
 
     private fun prepareStreams(source: RemoteJellyfinMediaSource): MediaSource {
@@ -422,14 +442,36 @@ class QueueManager(
         }.toList()
     }
 
+    /**
+     * Creates [MediaItem.SubtitleConfiguration]s for all external subtitle files downloaded with the item.
+     */
     @CheckResult
-    private fun createDownloadVideoMediaSource(mediaSourceId: String, fileUri: Uri): MediaSource {
+    private fun createLocalSubtitleMediaSources(
+        source: LocalJellyfinMediaSource,
+    ): List<MediaItem.SubtitleConfiguration> {
+        return source.subtitleFiles.map { subtitle ->
+            MediaItem.SubtitleConfiguration.Builder(subtitle.uri).apply {
+                setId("${ExternalSubtitleStream.ID_PREFIX}${subtitle.index}")
+                setLabel(subtitle.displayTitle)
+                setMimeType(subtitle.mimeType)
+                setLanguage(subtitle.language)
+            }.build()
+        }
+    }
+
+    @CheckResult
+    private fun createDownloadVideoMediaSource(
+        mediaSourceId: String,
+        fileUri: Uri,
+        subtitleConfigurations: List<MediaItem.SubtitleConfiguration>,
+    ): MediaSource {
         val factory: MediaSource.Factory = get()
 
         val mediaItem = MediaItem.Builder()
             .setMediaId(mediaSourceId)
             .setUri(fileUri)
             .setCustomCacheKey(fileUri.toString())
+            .setSubtitleConfigurations(subtitleConfigurations)
             .build()
 
         return factory.createMediaSource(mediaItem)

@@ -30,5 +30,9 @@ data class DownloadFileEntity(
     @ColumnInfo(name = "file_name") val fileName: String,
     @ColumnInfo(name = "uri") val uri: Uri,
     @ColumnInfo(name = "status") val status: DownloadStatus = DownloadStatus.QUEUED,
+    @ColumnInfo(name = "subtitle_index") val subtitleIndex: Int? = null,
+    @ColumnInfo(name = "subtitle_language") val subtitleLanguage: String? = null,
+    @ColumnInfo(name = "subtitle_codec") val subtitleCodec: String? = null,
+    @ColumnInfo(name = "subtitle_display_title") val subtitleDisplayTitle: String? = null,
 )
 
