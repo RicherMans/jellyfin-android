@@ -57,7 +57,7 @@ jobs:
 
       - name: Set version
         run: |
-          UPSTREAM_TAG=$(git describe --tags --abbrev=0 upstream/master 2>/dev/null || true)
+          UPSTREAM_TAG=$(git ls-remote --tags upstream 'refs/tags/v*' | awk '{print $2}' | sed 's#refs/tags/##' | sed 's/\^{}//' | grep -E '^v[0-9]' | sort -V | tail -1)
           if [ -z "$UPSTREAM_TAG" ]; then UPSTREAM_TAG="v0.0.0"; fi
           echo "UPSTREAM_VERSION=${UPSTREAM_TAG#v}" >> "$GITHUB_ENV"
           echo "JELLYFIN_VERSION=${UPSTREAM_TAG#v}" >> "$GITHUB_ENV"
