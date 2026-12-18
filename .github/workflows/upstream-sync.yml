@@ -1,0 +1,103 @@
+name: Upstream sync
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    name: Sync upstream, build and publish
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout fork patches
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: feat/download-subtitles
+          fetch-depth: 0
+
+      - name: Setup Java
+        uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version-file: .tools-versions
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
+
+      - name: Fetch upstream master
+        run: |
+          git remote add upstream https://github.com/jellyfin/jellyfin-android.git
+          git fetch upstream master
+
+      - name: Merge upstream master
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git merge --no-edit upstream/master; then
+            conflicts=$(git diff --name-only --diff-filter=U | tr '\n' ',')
+            body="Upstream sync failed with merge conflicts in: ${conflicts} Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            gh issue create --title "Upstream sync conflict ($(date -u +%Y-%m-%d))" --body "$body"
+            exit 1
+          fi
+          git push --force origin HEAD:refs/heads/auto-upstream-build
+          echo "build_sha=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Set version
+        run: echo "JELLYFIN_VERSION=2.7.5-upstream.$((100000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+
+      - name: Decode keystore
+        env:
+          KEYSTORE: ${{ secrets.KEYSTORE }}
+        run: printf '%s' "$KEYSTORE" | base64 --decode > keystore.jks
+
+      - name: Build release
+        env:
+          KEYSTORE_FILE: ${{ github.workspace }}/keystore.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew assembleProprietaryRelease bundleProprietaryRelease versionTxt
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p build/release
+          find app/build/outputs/apk/proprietary/release -type f -name '*.apk' -exec cp {} build/release/ \;
+          find app/build/outputs/bundle/proprietaryRelease -type f -name '*.aab' -exec cp {} build/release/ \;
+          cp app/build/version.txt build/release/
+          ls -lh build/release
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: auto-build-${{ github.run_number }}
+          path: build/release/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="auto-$(date -u +%Y%m%d-%H%M)-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" --title "Auto build $TAG" --notes "Automatic upstream sync build from commit ${BUILD_SHA}." --target "$BUILD_SHA" --prerelease
+          gh release upload "$TAG" build/release/* --clobber
+
+      - name: Prune old auto releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tags=$(gh release list --limit 100 --json tagName --jq '.[].tagName' | grep '^auto-' | sort -r || true)
+          echo "$tags" | tail -n +4 | while read tag; do
+            if [ -n "$tag" ]; then gh release delete "$tag" --yes --cleanup-tag; fi
+          done
